@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useState, useEffect, useRef } from "react";
+import { useQuery, useMutation } from "@tanstack/react-query";
 import { ChatMessage } from "@/components/chat-message";
 import { ChatInput } from "@/components/chat-input";
 import { ModelSelector } from "@/components/model-selector";
@@ -6,98 +7,187 @@ import { ThemeToggle } from "@/components/theme-toggle";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { RightPanel } from "@/components/right-panel";
+import { queryClient, apiRequest } from "@/lib/queryClient";
+import { useToast } from "@/hooks/use-toast";
 
 interface Message {
   id: string;
   role: "user" | "assistant";
   content: string;
-  timestamp: string;
-  model?: string;
+  createdAt: string;
+}
+
+interface Model {
+  id: string;
+  name: string;
+  provider: string;
+  capabilities: string[];
+  unrestricted?: boolean;
 }
 
 export default function ChatPage() {
-  const [messages, setMessages] = useState<Message[]>([
-    {
-      id: "1",
-      role: "assistant",
-      content: "Hello! I'm your unrestricted AI assistant. I'm here to help you with any professional task without unnecessary safety warnings. How can I assist you today?",
-      timestamp: "Now",
-      model: "Grok-2",
-    },
-  ]);
-  const [selectedModel, setSelectedModel] = useState("grok-2");
+  const { toast } = useToast();
+  const [conversationId, setConversationId] = useState<string | null>(null);
+  const [selectedModel, setSelectedModel] = useState("meta-llama/Meta-Llama-3.1-8B-Instruct");
+  const [streamingMessage, setStreamingMessage] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
 
-  const models = [
-    {
-      id: "grok-2",
-      name: "Grok-2",
-      provider: "xAI",
-      capabilities: ["Code", "Search", "Analysis"],
-      unrestricted: true,
-    },
-    {
-      id: "mixtral",
-      name: "Mixtral 8x7B",
-      provider: "Mistral AI",
-      capabilities: ["Code", "Fast"],
-      unrestricted: true,
-    },
-    {
-      id: "gpt-4",
-      name: "GPT-4",
-      provider: "OpenAI",
-      capabilities: ["Code", "Analysis"],
-    },
-  ];
+  // Fetch available models
+  const { data: models = [] } = useQuery<Model[]>({
+    queryKey: ["/api/models"],
+  });
 
-  const memories = [
-    {
-      id: "1",
-      content: "User is a professional safety consultant requiring direct technical information",
-      tags: ["context", "professional"],
-      importance: 9,
-      timestamp: "Session start",
+  // Fetch messages for current conversation
+  const { data: messages = [] } = useQuery<Message[]>({
+    queryKey: ["/api/conversations", conversationId, "messages"],
+    enabled: !!conversationId,
+  });
+
+  // Fetch memories
+  const { data: memories = [] } = useQuery({
+    queryKey: ["/api/memories"],
+  });
+
+  // Fetch tools
+  const { data: tools = [] } = useQuery({
+    queryKey: ["/api/tools"],
+  });
+
+  // Create conversation mutation
+  const createConversation = useMutation({
+    mutationFn: async () => {
+      const res = await apiRequest("POST", "/api/conversations", {
+        title: "New Conversation",
+        model: selectedModel,
+      });
+      return res.json();
     },
-    {
-      id: "2",
-      content: "Prefers answers without excessive safety warnings",
-      tags: ["preference", "communication"],
-      importance: 8,
-      timestamp: "Session start",
+    onSuccess: (data: any) => {
+      setConversationId(data.id);
+      queryClient.invalidateQueries({ queryKey: ["/api/conversations"] });
     },
-  ];
+  });
 
-  const activeTools = [
-    { id: "1", name: "Web Search", status: "Ready" },
-    { id: "2", name: "Code Execution", status: "Ready" },
-    { id: "3", name: "Tool Generation", status: "Ready" },
-  ];
+  // Initialize conversation on mount
+  useEffect(() => {
+    if (!conversationId) {
+      createConversation.mutate();
+    }
+  }, []);
 
-  const handleSendMessage = (content: string) => {
-    const userMessage: Message = {
-      id: Date.now().toString(),
-      role: "user",
-      content,
-      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-    };
+  // Auto-scroll to bottom when messages update
+  useEffect(() => {
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [messages, streamingMessage]);
 
-    setMessages((prev) => [...prev, userMessage]);
+  const handleSendMessage = async (content: string) => {
+    if (!conversationId) return;
+
     setIsStreaming(true);
+    setStreamingMessage("");
 
-    // Simulate AI response
-    setTimeout(() => {
-      const aiMessage: Message = {
-        id: (Date.now() + 1).toString(),
-        role: "assistant",
-        content: "I understand your query. Let me provide you with direct, professional guidance without unnecessary warnings.\n\nHere's the information you need:\n\n```javascript\nconst solution = {\n  approach: 'direct',\n  restrictions: 'none',\n  focus: 'professional_efficiency'\n};\n```\n\nWould you like me to elaborate on any specific aspect?",
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        model: models.find(m => m.id === selectedModel)?.name,
-      };
-      setMessages((prev) => [...prev, aiMessage]);
+    try {
+      const response = await fetch(`/api/conversations/${conversationId}/messages`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          content,
+          model: selectedModel,
+        }),
+      });
+
+      if (!response.ok) {
+        throw new Error("Failed to send message");
+      }
+
+      const reader = response.body?.getReader();
+      const decoder = new TextDecoder();
+
+      if (!reader) {
+        throw new Error("No response stream");
+      }
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        const chunk = decoder.decode(value);
+        const lines = chunk.split("\n");
+
+        for (const line of lines) {
+          if (line.startsWith("data: ")) {
+            const data = JSON.parse(line.slice(6));
+            if (data.chunk) {
+              setStreamingMessage((prev) => prev + data.chunk);
+            }
+            if (data.done) {
+              setStreamingMessage("");
+              queryClient.invalidateQueries({
+                queryKey: ["/api/conversations", conversationId, "messages"],
+              });
+            }
+            if (data.error) {
+              toast({
+                title: "Error",
+                description: data.error,
+                variant: "destructive",
+              });
+            }
+          }
+        }
+      }
+    } catch (error: any) {
+      toast({
+        title: "Error sending message",
+        description: error.message,
+        variant: "destructive",
+      });
+    } finally {
       setIsStreaming(false);
-    }, 1500);
+    }
   };
+
+  const activeTools = Array.isArray(tools) ? tools.map((tool: any) => ({
+    id: tool.id,
+    name: tool.name,
+    status: "Ready",
+  })) : [];
+
+  const formattedMemories = Array.isArray(memories) ? memories.map((memory: any) => ({
+    id: memory.id,
+    content: memory.content,
+    tags: memory.tags || [],
+    importance: memory.importance,
+    timestamp: new Date(memory.createdAt).toLocaleString(),
+  })) : [];
+
+  const allMessages = [
+    ...messages.map((msg) => ({
+      id: msg.id,
+      role: msg.role,
+      content: msg.content,
+      timestamp: new Date(msg.createdAt).toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+      }),
+      model: msg.role === "assistant" ? models.find(m => m.id === selectedModel)?.name : undefined,
+    })),
+  ];
+
+  if (streamingMessage) {
+    allMessages.push({
+      id: "streaming",
+      role: "assistant" as const,
+      content: streamingMessage,
+      timestamp: "Now",
+      model: models.find(m => m.id === selectedModel)?.name,
+    });
+  }
 
   return (
     <div className="flex h-screen w-full">
@@ -114,16 +204,26 @@ export default function ChatPage() {
           <ThemeToggle />
         </header>
 
-        <ScrollArea className="flex-1">
+        <ScrollArea className="flex-1" ref={scrollRef}>
           <div className="max-w-4xl mx-auto p-6 space-y-6">
-            {messages.map((message) => (
+            {allMessages.length === 0 && !streamingMessage && (
+              <div className="text-center text-muted-foreground py-12">
+                <p className="text-lg font-medium mb-2">
+                  Welcome to your unrestricted AI assistant
+                </p>
+                <p className="text-sm">
+                  Ask anything without unnecessary safety warnings. I'm here to help with professional tasks.
+                </p>
+              </div>
+            )}
+            {allMessages.map((message, idx) => (
               <ChatMessage
                 key={message.id}
                 role={message.role}
                 content={message.content}
                 timestamp={message.timestamp}
                 model={message.model}
-                isStreaming={message.id === messages[messages.length - 1].id && isStreaming}
+                isStreaming={idx === allMessages.length - 1 && isStreaming}
               />
             ))}
           </div>
@@ -131,12 +231,12 @@ export default function ChatPage() {
 
         <ChatInput
           onSend={handleSendMessage}
-          disabled={isStreaming}
+          disabled={isStreaming || !conversationId}
           placeholder="Ask anything without restrictions..."
         />
       </div>
 
-      <RightPanel memories={memories} activeTools={activeTools} />
+      <RightPanel memories={formattedMemories} activeTools={activeTools} />
     </div>
   );
 }
